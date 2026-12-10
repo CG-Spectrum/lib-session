@@ -154,6 +154,10 @@ if (now !== "held") return refuse(); // ⛔ "unavailable" is NO
 // A page that needs several: ONE request, a word per key.
 const page = await permissions.checkMany(personFromSession(session), ["some.permission", "other.permission"]);
 if (page["other.permission"] === "held") showEditor(); // ⛔ "unavailable" is NO here too
+
+// AT WHICH scope values: one request, the login form only.
+const reach = await permissions.checkReach(personFromSession(session), "course.change.propose", { timeoutMs: 1500 });
+if (reach.kind === "reach") useDisciplines(reach.everywhere ? ALL : reach.values); // ⛔ "unavailable" reaches nothing
 ```
 
 | | Reads | Fresh | Decides |
@@ -161,6 +165,7 @@ if (page["other.permission"] === "held") showEditor(); // ⛔ "unavailable" is N
 | `showsPermission(session, key)` | the verified token's `permissions` claim | up to 15 minutes old | ⛔ nothing: navigation and display only |
 | `check(person, key)` | `POST /permissions/check` on the hub | this moment | ✅ writes, and reads of student records or money |
 | `checkMany(person, keys)` | the same path, `permissions` in the body | this moment | ✅ the same, for up to 16 keys in one request |
+| `checkReach(person, key)` | the same path, `reach` in the body | this moment | ✅ at which scope values the permission is held |
 
 - `session.permissions` is `null` when the hub sent no claim (an older hub, the
   claim switched off, or a read that failed) and `[]` when it sent an empty
@@ -180,6 +185,18 @@ if (page["other.permission"] === "held") showEditor(); // ⛔ "unavailable" is N
   without a request; split the question. No keys answers `{}`. Needs a hub
   that knows the several-key form; an older hub answers 400, which is all
   `unavailable`, so adopting it early refuses rather than allows.
+- `checkReach` answers `{ kind: "reach", values, everywhere }` or
+  `{ kind: "unavailable" }`, never throws, never caches. `values` are the
+  stored scope values (for course editing, the model's department names).
+  ⚖️ `everywhere: true` means the permission is held ORGANISATION-WIDE and
+  reaches EVERY value (owner ruling, 10 Dec 2026): the app must expand it,
+  never treat it as nothing. The hub's sentinel for it, `"*"`
+  (`REACH_EVERYWHERE`), never appears in `values`. ⛔ Login form only (an
+  address is `unavailable` without a request). Any status but 200, a timeout
+  (default 4 seconds, `timeoutMs` to shorten it), or an answer that is not an
+  array of distinct non-empty strings is `unavailable`, which reaches nothing.
+  Needs a hub with the reach form (app-auth #80) and records 212; an older hub
+  answers 400, which is `unavailable`.
 - Who to ask about: `personFromSession(session)`, the login the hub signed into
   the token. A caller with no signed-in person (a Slack handler) may pass
   `{ address }`, a CGSI-issued address, only if the hub has named that app for
@@ -214,6 +231,15 @@ const db = recordsFor(session.region ?? homeRegion); // the app's own resolver
 HttpOnly, Secure, SameSite=Lax. Never a parent domain.
 
 ## Changes
+
+### 0.1.9: at which scope values, `checkReach`
+
+- `checkReach(person, key, { timeoutMs? })` on the object
+  `createPermissionCheck` returns, `ReachNow`, `REACH_EVERYWHERE` (`"*"`) and
+  `HUB_REACH_MAX_VALUES` (256). One POST to `/permissions/check` with
+  `reach`; organisation-wide comes back as `everywhere: true`.
+- `check` and `checkMany` are unchanged; `ask` takes an optional timeout
+  internally, defaulting to the same 4 seconds.
 
 ### 0.1.8: organisation and region claims
 

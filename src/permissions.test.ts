@@ -5,7 +5,8 @@ import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import { describe, expect, it } from "vitest";
 import { createHub } from "./hub";
 import {
-  HUB_PERMISSION_CHECK_MAX, HUB_PERMISSION_CHECK_TIMEOUT_MS, createPermissionCheck, personFromSession, showsPermission,
+  HUB_PERMISSION_CHECK_MAX, HUB_PERMISSION_CHECK_TIMEOUT_MS, HUB_REACH_MAX_VALUES, REACH_EVERYWHERE, createPermissionCheck,
+  personFromSession, showsPermission,
 } from "./permissions";
 import { REGIONS, type AppSession } from "./core";
 
@@ -325,5 +326,78 @@ describe("checkMany: several decisions, ONE request", () => {
     await pc().checkMany(addr, keys);
     const all = logs.join(" ");
     for (const v of [KEY, "user_01ABC", "someone@example.test", ...keys]) expect(all).not.toContain(v);
+  });
+});
+
+describe("checkReach: at which scope values, now", () => {
+  const person = { login: { provider: "workos", subject: "user_01ABC" } };
+  const KEYQ = "course.change.propose";
+
+  it("one POST to the check path with { reach, login }, this app's key, no-store", async () => {
+    const { calls, pc } = standIn(() => json(200, { reach: ["Game Design"] }));
+    expect(await pc().checkReach(person, KEYQ)).toEqual({ kind: "reach", values: ["Game Design"], everywhere: false });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`${HUB}/permissions/check`);
+    expect(calls[0]!.body).toEqual({ reach: KEYQ, login: person.login });
+    expect(calls[0]!.init.cache).toBe("no-store");
+    expect((calls[0]!.init.headers as Record<string, string>).authorization).toBe(`Bearer ${KEY}`);
+  });
+  it("⚖️ '*' is EVERYWHERE (owner ruling 10 Dec 2026): never a value, always the flag", async () => {
+    expect(REACH_EVERYWHERE).toBe("*");
+    const only = standIn(() => json(200, { reach: ["*"] }));
+    expect(await only.pc().checkReach(person, KEYQ)).toEqual({ kind: "reach", values: [], everywhere: true });
+    const mixed = standIn(() => json(200, { reach: ["*", "Game Design"] }));
+    expect(await mixed.pc().checkReach(person, KEYQ)).toEqual({ kind: "reach", values: ["Game Design"], everywhere: true });
+  });
+  it("held nowhere is an answer: no values, not everywhere", async () => {
+    const { pc } = standIn(() => json(200, { reach: [] }));
+    expect(await pc().checkReach(person, KEYQ)).toEqual({ kind: "reach", values: [], everywhere: false });
+  });
+  it("⛔ the address form is unavailable without a request", async () => {
+    const { calls, pc, logs } = standIn(() => json(200, { reach: ["*"] }));
+    expect(await pc().checkReach({ address: "a@example.test" }, KEYQ)).toEqual({ kind: "unavailable" });
+    expect(calls).toEqual([]);
+    expect(logs).toEqual(["permission checkReach unavailable: login only"]);
+  });
+  it("⛔ every status but 200 is unavailable, and so is every malformed body", async () => {
+    for (const status of [400, 401, 403, 404, 415, 500, 503]) {
+      const { pc } = standIn(() => json(status, { reach: ["*"] }));
+      expect(await pc().checkReach(person, KEYQ), String(status)).toEqual({ kind: "unavailable" });
+    }
+    for (const body of [{}, { reach: "Game Design" }, { reach: [1] }, { reach: [""] }, { reach: ["a", "a"] },
+                        { reach: null }, { held: true }, [],
+                        { reach: Array.from({ length: HUB_REACH_MAX_VALUES + 1 }, (_, i) => `v${i}`) }]) {
+      const { pc, logs } = standIn(() => json(200, body));
+      expect(await pc().checkReach(person, KEYQ), JSON.stringify(body)).toEqual({ kind: "unavailable" });
+      expect(logs.join(" ")).toContain("checkReach unavailable");
+    }
+  });
+  it("⛔ no key or a plain-http hub: unavailable, without a request", async () => {
+    const a = standIn(() => json(200, { reach: ["*"] }));
+    expect(await a.pc(undefined).checkReach(person, KEYQ)).toEqual({ kind: "unavailable" });
+    expect(a.calls).toEqual([]);
+    const plain = createPermissionCheck({
+      hubUrl: "http://hub.example.test", serviceKey: KEY, log: () => {},
+      fetch: (async () => json(200, { reach: ["*"] })) as typeof fetch,
+    });
+    expect(await plain.checkReach(person, KEYQ)).toEqual({ kind: "unavailable" });
+  });
+  it("⛔ a timeout is unavailable, by name, and honours timeoutMs", async () => {
+    const logs: string[] = [];
+    const hang = createPermissionCheck({
+      hubUrl: HUB, serviceKey: KEY, log: (m) => logs.push(m),
+      fetch: ((_: unknown, init?: RequestInit) => new Promise<Response>((_r, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      })) as typeof fetch,
+    });
+    const started = Date.now();
+    expect(await hang.checkReach(person, KEYQ, { timeoutMs: 50 })).toEqual({ kind: "unavailable" });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(logs).toEqual(["permission checkReach unavailable: timeout"]);
+  });
+  it("a network failure is unavailable and nothing throws; logs never carry a value", async () => {
+    const { pc, logs } = standIn(() => { throw new TypeError("fetch failed: user_01ABC Game Design"); });
+    expect(await pc().checkReach(person, KEYQ)).toEqual({ kind: "unavailable" });
+    expect(logs).toEqual(["permission checkReach unavailable: network"]);
   });
 });

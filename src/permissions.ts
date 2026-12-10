@@ -10,6 +10,9 @@
 //   permissions.checkMany(person, [..keys])       the same, for up to 16 keys
 //                                                 in ONE request: a page that
 //                                                 needs several asks once.
+//   permissions.checkReach(person, key)           AT WHICH scope values the
+//                                                 person holds one permission
+//                                                 (the hub's reach form).
 //
 // ⛔ THE CLAIM DECIDES NOTHING. Every write, and every read of student records
 // or money, calls the check at the moment it decides. Showing a tab that then
@@ -43,6 +46,31 @@ export const HUB_PERMISSION_CHECK_MAX = 16;
  * ⚖️ ANYTHING BUT "held" IS NO.
  */
 export type PermissionNow = "held" | "not_held" | "unavailable";
+
+/**
+ * The hub's sentinel for a permission held ORGANISATION-WIDE (platform-records
+ * 212). It means EVERY value of the permission's scope (owner ruling, 10 Dec
+ * 2026: an organisation-wide holder keeps all access). checkReach never puts
+ * it in `values`; it sets `everywhere` instead, so an app cannot mistake it
+ * for a value and match nothing with it.
+ */
+export const REACH_EVERYWHERE = "*";
+
+/**
+ * At which scope values the person holds a permission, now.
+ *
+ *   { kind: "reach", values, everywhere }   the hub answered in this call.
+ *       `values`: the stored scope values (for course editing, the model's
+ *       department names), distinct, never "*". `everywhere`: held
+ *       organisation-wide, so EVERY value: ⚖️ the app must expand it (the
+ *       courses app: every discipline). `values` may be [] with `everywhere`
+ *       false: held nowhere the hub can name.
+ *   { kind: "unavailable" }   the hub could not be asked, refused, timed out
+ *       or said something unrecognised. ⛔ Reach NOTHING.
+ */
+export type ReachNow =
+  | { kind: "reach"; values: string[]; everywhere: boolean }
+  | { kind: "unavailable" };
 
 /** Who the check is about: exactly one of the two forms the hub accepts. */
 export type PermissionPerson =
@@ -102,7 +130,18 @@ export interface PermissionCheck {
    * nothing and answers `{}`. Never throws, never caches.
    */
   checkMany<K extends string>(person: PermissionPerson, permissions: readonly K[]): Promise<Record<K, PermissionNow>>;
+  /**
+   * At which scope values does this person hold this permission RIGHT NOW?
+   * One POST to the hub (`{ reach, login }`). ⛔ The LOGIN form only: an
+   * address is "unavailable" without a request (the hub has no address form
+   * of this question). ⛔ Never throws, never caches; "unavailable" on any
+   * failure, after `timeoutMs` (default HUB_PERMISSION_CHECK_TIMEOUT_MS).
+   */
+  checkReach(person: PermissionPerson, permission: string, options?: { timeoutMs?: number }): Promise<ReachNow>;
 }
+
+/** The most values a reach answer may carry, as the hub's own cap. */
+export const HUB_REACH_MAX_VALUES = 256;
 
 const KEY = /^[\x21-\x7e]{16,512}$/;
 /** The key travels in a header, so the hub must be HTTPS. Plain HTTP only to this machine, for local development. */
@@ -121,7 +160,9 @@ export function createPermissionCheck(o: PermissionCheckOptions): PermissionChec
    * way there is no answer, with a reason WORD already logged. `what` names
    * the call in the log: "permission check" or "permission checkMany".
    */
-  async function ask(what: string, body: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  async function ask(
+    what: string, body: Record<string, unknown>, timeoutMs = HUB_PERMISSION_CHECK_TIMEOUT_MS,
+  ): Promise<Record<string, unknown> | null> {
     // ⛔ No key, no question: an app that forgot its key is refused here,
     // without the hub, rather than sending a request that cannot succeed.
     if (typeof o.serviceKey !== "string" || !KEY.test(o.serviceKey)) {
@@ -137,7 +178,7 @@ export function createPermissionCheck(o: PermissionCheckOptions): PermissionChec
     let res: Response;
     try {
       res = await doFetch(`${base}/permissions/check`, {
-        method: "POST", cache: "no-store", signal: AbortSignal.timeout(HUB_PERMISSION_CHECK_TIMEOUT_MS),
+        method: "POST", cache: "no-store", signal: AbortSignal.timeout(timeoutMs),
         headers: { "content-type": "application/json", authorization: `Bearer ${o.serviceKey}` },
         body: JSON.stringify(body),
       });
@@ -196,6 +237,27 @@ export function createPermissionCheck(o: PermissionCheckOptions): PermissionChec
       }
       log("permission checkMany unavailable: body");
       return every("unavailable");
+    },
+
+    async checkReach(person, permission, options = {}) {
+      const unavailable: ReachNow = { kind: "unavailable" };
+      if (!("login" in person)) {
+        log("permission checkReach unavailable: login only");
+        return unavailable;
+      }
+      const t = options.timeoutMs;
+      const timeoutMs = typeof t === "number" && Number.isFinite(t) && t > 0 ? t : HUB_PERMISSION_CHECK_TIMEOUT_MS;
+      const j = await ask("permission checkReach", { reach: permission, ...personBody(person) }, timeoutMs);
+      if (!j) return unavailable;
+      // ⛔ An array of distinct non-empty strings, within the cap, or no answer.
+      const r = j.reach;
+      if (!Array.isArray(r) || r.length > HUB_REACH_MAX_VALUES
+          || !r.every((v) => typeof v === "string" && v.length > 0) || new Set(r).size !== r.length) {
+        log("permission checkReach unavailable: body");
+        return unavailable;
+      }
+      const all = r as string[];
+      return { kind: "reach", values: all.filter((v) => v !== REACH_EVERYWHERE), everywhere: all.includes(REACH_EVERYWHERE) };
     },
   };
 }
